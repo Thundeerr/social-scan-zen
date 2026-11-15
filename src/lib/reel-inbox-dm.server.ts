@@ -269,6 +269,8 @@ export async function dmWebhook(request: Request) {
     const body = JSON.parse(bytes.toString("utf8"));
     await noteWebhook("parsed", body);
     dmEvents(body); // malformed batches are rejected before any storage
+    const { ingestConvertedInbox } = await import("./kiikii-converted-inbox.server");
+    await ingestConvertedInbox(body);
     await ingestDm(body); // acknowledge only after durable transaction; Meta can retry
     const { ingestWebsiteDm } = await import("./kiikii-dm-redirect.server");
     await ingestWebsiteDm(body);

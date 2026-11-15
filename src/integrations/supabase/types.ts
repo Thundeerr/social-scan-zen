@@ -642,8 +642,13 @@ export type Database = {
           scheduled_for: string | null
           share_to_feed: boolean
           status: string
+          story_link_delay_seconds: number | null
           story_link_label: string
+          story_link_not_before: string | null
           story_link_url: string
+          story_media_reusable: boolean
+          story_media_type: string | null
+          story_mention_username: string | null
           story_publish_mode: string
           story_storage_path: string | null
           target_ig_user_id: string | null
@@ -691,8 +696,13 @@ export type Database = {
           scheduled_for?: string | null
           share_to_feed?: boolean
           status?: string
+          story_link_delay_seconds?: number | null
           story_link_label?: string
+          story_link_not_before?: string | null
           story_link_url?: string
+          story_media_reusable?: boolean
+          story_media_type?: string | null
+          story_mention_username?: string | null
           story_publish_mode?: string
           story_storage_path?: string | null
           target_ig_user_id?: string | null
@@ -740,8 +750,13 @@ export type Database = {
           scheduled_for?: string | null
           share_to_feed?: boolean
           status?: string
+          story_link_delay_seconds?: number | null
           story_link_label?: string
+          story_link_not_before?: string | null
           story_link_url?: string
+          story_media_reusable?: boolean
+          story_media_type?: string | null
+          story_mention_username?: string | null
           story_publish_mode?: string
           story_storage_path?: string | null
           target_ig_user_id?: string | null
@@ -2069,6 +2084,11 @@ export type Database = {
           daily_limit: number
           model: string
           slots: string[]
+          story_enabled: boolean
+          story_mention_username: string | null
+          story_source_ig_user_id: string | null
+          story_template_next_index: number
+          story_template_storage_paths: string[]
           timezone: string
           updated_at: string
           user_id: string
@@ -2077,6 +2097,11 @@ export type Database = {
           daily_limit?: number
           model: string
           slots?: string[]
+          story_enabled?: boolean
+          story_mention_username?: string | null
+          story_source_ig_user_id?: string | null
+          story_template_next_index?: number
+          story_template_storage_paths?: string[]
           timezone?: string
           updated_at?: string
           user_id: string
@@ -2085,6 +2110,11 @@ export type Database = {
           daily_limit?: number
           model?: string
           slots?: string[]
+          story_enabled?: boolean
+          story_mention_username?: string | null
+          story_source_ig_user_id?: string | null
+          story_template_next_index?: number
+          story_template_storage_paths?: string[]
           timezone?: string
           updated_at?: string
           user_id?: string
@@ -3706,6 +3736,10 @@ export type Database = {
         Args: { p_token: string; p_user: string }
         Returns: undefined
       }
+      configure_model_post_story: {
+        Args: { p_post_id: string }
+        Returns: boolean
+      }
       confirm_content_handoff: {
         Args: { _channel: string; _content_post_id: string }
         Returns: undefined
@@ -3713,6 +3747,10 @@ export type Database = {
       content_review_command: {
         Args: { p_action: string; p_payload?: Json; p_user: string }
         Returns: Json
+      }
+      ensure_model_story_time: {
+        Args: { p_lease_token: string; p_post_id: string }
+        Returns: string
       }
       fanvue_secret_get: { Args: { p_user: string }; Returns: Json }
       fanvue_secret_put: {
