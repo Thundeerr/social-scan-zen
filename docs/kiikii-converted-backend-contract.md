@@ -19,3 +19,7 @@ Keep message IDs, deletion tombstones, opt-outs, ownership and claim state durab
 Shadow capture stores incoming messages but does not prove that Cupid ignores the chat. No automatic reply, generation worker, recurring worker timer or new-follower outreach is enabled by this receiver. Exclusive per-chat handoff from Cupid is a separate prerequisite before any live fallback sender is implemented.
 
 Text retention is 30 days when `kiikii_converted_purge_text` is invoked. While draft generation is disabled, schedule this private purge independently so retention does not depend on the future UI or worker.
+
+## Retention job
+
+- pg_cron job `kiikii-converted-text-retention-hourly` (`41 * * * *`) runs `select public.kiikii_converted_purge_text(1000)`, recorded in migration `20261115182443_kiikii_converted_text_retention.sql`. It clears only expired message/draft text; message IDs, contacts, opt-outs and deletion tombstones are kept.
