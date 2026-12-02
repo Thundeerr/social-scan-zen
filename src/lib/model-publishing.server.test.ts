@@ -11,21 +11,23 @@ const bytes = Buffer.from("immutable video content"),
   sha256 = createHash("sha256").update(bytes).digest("hex");
 beforeEach(() => {
   vi.resetAllMocks();
-  m.rpc.mockImplementation(async (_name, p) => ({
+  m.rpc.mockImplementation(async (name, p) => ({
     data:
-      p.p_action === "get"
-        ? { ...ref, status: "approved", sha256, media_path: "source", bytes: bytes.length }
-        : { connected: true, post_id: null },
+      name === "model_repost_command" && p.p_action === "lookup"
+        ? null
+        : p.p_action === "get"
+          ? { ...ref, status: "approved", sha256, media_path: "source", bytes: bytes.length }
+          : { connected: true, post_id: null },
     error: null,
   }));
-  m.download.mockResolvedValue({ data: new Blob([bytes]), error: null });
+  m.download.mockResolvedValue({ data: new Blob([Uint8Array.from(bytes)]), error: null });
   m.upload.mockResolvedValue({ error: null });
 });
 it("authorizes before accessing private files", async () => {
   m.rpc.mockResolvedValue({ error: { message: "secret" } });
   await expect(
     modelPublishing("intruder", { action: "prepare", publish_mode: "trial", ...ref }),
-  ).rejects.toThrow("nicht möglich");
+  ).rejects.toThrow("Freigabe konnte nicht geprüft werden");
   expect(m.download).not.toHaveBeenCalled();
 });
 it("copies only verified media insert-only and never publishes on prepare", async () => {
@@ -38,7 +40,7 @@ it("copies only verified media insert-only and never publishes on prepare", asyn
   expect(m.rpc.mock.calls.some(([, p]) => p.p_action === "prepare")).toBe(true);
 });
 it("rejects changed media before transfer", async () => {
-  m.download.mockResolvedValue({ data: new Blob([Buffer.alloc(bytes.length)]), error: null });
+  m.download.mockResolvedValue({ data: new Blob([new Uint8Array(bytes.length)]), error: null });
   await expect(
     modelPublishing("owner", { action: "prepare", publish_mode: "trial", ...ref }),
   ).rejects.toThrow("geändert");
@@ -52,7 +54,7 @@ it("accepts a lost upload receipt only after verifying the existing copy", async
 it("rejects an unverified conflicting destination", async () => {
   m.upload.mockResolvedValue({ error: {} });
   m.download
-    .mockResolvedValueOnce({ data: new Blob([bytes]) })
+    .mockResolvedValueOnce({ data: new Blob([Uint8Array.from(bytes)]) })
     .mockResolvedValueOnce({ data: new Blob(["different"]) });
   await expect(
     modelPublishing("owner", { action: "prepare", publish_mode: "trial", ...ref }),

@@ -18,6 +18,15 @@ export async function modelPublishing(
   user: string,
   action: ModelPublishAction,
 ): Promise<ModelPublishStatus> {
+  if (
+    action.action === "prepare" ||
+    action.action === "schedule_preview" ||
+    action.action === "schedule"
+  ) {
+    const { authorizedModelRepost } = await import("./model-reposts.server");
+    const authorized = await authorizedModelRepost(user, action);
+    if (authorized) return authorized;
+  }
   if (action.action === "queue" || action.action === "schedule_preview")
     return command(user, action.action, action);
   const status = (await command(user, "status", action)) as ModelPublishStatus;

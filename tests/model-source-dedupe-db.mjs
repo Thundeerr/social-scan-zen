@@ -1241,6 +1241,470 @@ try {
     );
     await db.exec("reset role");
   }
+
+  const beforeReposts = checks;
+  await db.exec(await migration("20261202135628_model_intentional_repost_authorization.sql"));
+  const origin = await prepare(await review({ title: "Authorized repost original" }));
+  const reuseSource = await source("instagram:repostFixture", [
+    { kind: "sha256", value: origin.output },
+  ]);
+  await bind(origin, reuseSource);
+  await publish(origin);
+  const originClaim = await value("select public.claim_due_content_post_v2($1,$2) v", [
+    origin.post,
+    owner,
+  ]);
+  const originPublication = await value(
+    "select id v from content_publications where content_post_id=$1 and channel='reel'",
+    [origin.post],
+  );
+  const writeOrigin = (pub, post = {}) =>
+    value("select public.write_content_publish_state($1,$2,$3,$4,$5,null,'{}') v", [
+      origin.post,
+      originClaim.lease_token,
+      originPublication,
+      JSON.stringify(pub),
+      JSON.stringify(post),
+    ]);
+  equal(
+    await writeOrigin({ external_action_started_at: new Date().toISOString() }),
+    true,
+    "ordinary first intent still works after authorization migration",
+  );
+  equal(
+    await writeOrigin(
+      {
+        status: "published",
+        platform_media_id: "verified-repost-original",
+        published_ig_user_id: "12300",
+        published_at: new Date().toISOString(),
+      },
+      { status: "published", published_at: new Date().toISOString() },
+    ),
+    true,
+    "ordinary receipt still works",
+  );
+  const futureDay = new Date(Date.now() + 10 * 86400000);
+  futureDay.setUTCHours(2, 0, 0, 0);
+  const slot = futureDay.toISOString();
+  const allow = (patch = {}) => {
+    const a = {
+      id: crypto.randomUUID(),
+      user: owner,
+      review: origin.id,
+      original: origin.post,
+      sha: origin.output,
+      slot,
+      caption: "Approved intentional repost caption",
+      permission: { instruction_ref: "Explicit user-selected fixture" },
+      ...patch,
+    };
+    return value("select public.authorize_model_repost($1,$2,$3,$4,$5,$6,$7,$8) v", [
+      a.id,
+      a.user,
+      a.review,
+      a.original,
+      a.sha,
+      a.slot,
+      a.caption,
+      JSON.stringify(a.permission),
+    ]);
+  };
+  for (const role of ["anon", "authenticated", "service_role"]) {
+    await db.exec(`set role ${role}`);
+    await rejects(
+      () => allow(),
+      /permission|operator/i,
+      `${role} cannot issue intentional repost permission`,
+    );
+    await rejects(
+      () => db.query("select * from content_dedupe.repost_authorizations"),
+      /permission/i,
+      `${role} cannot read private approval ledger`,
+    );
+    await db.exec("reset role");
+  }
+  await rejects(
+    () => allow({ sha: "f".repeat(64) }),
+    /approved exact output/i,
+    "wrong output hash cannot be authorized",
+  );
+  await rejects(
+    () => allow({ user: other }),
+    /approved exact output/i,
+    "foreign review cannot be authorized",
+  );
+  await rejects(
+    () => allow({ slot: new Date(Date.now() - 1000).toISOString() }),
+    /future slot/i,
+    "past authorization is rejected",
+  );
+  await rejects(
+    () => allow({ permission: {} }),
+    /exact approval/i,
+    "missing instruction evidence cannot authorize reuse",
+  );
+  const authId = crypto.randomUUID(),
+    authorized = await allow({ id: authId });
+  equal(
+    (await allow({ id: authId })).post_id,
+    authorized.post_id,
+    "authorization retry returns same new post ID",
+  );
+  await rejects(
+    () => allow({ id: authId, caption: "Changed" }),
+    /idempotency key/i,
+    "authorization identity cannot be replaced",
+  );
+  await rejects(
+    () => allow(),
+    /windows overlap/i,
+    "two intents for overlapping source windows cannot queue",
+  );
+  const variant = await review({ title: "Explicit output variant" });
+  await bind(variant, reuseSource);
+  await db.query("update content_review_items set status='pending' where id=$1", [variant.id]);
+  await rejects(
+    () =>
+      allow({
+        review: variant.id,
+        sha: variant.output,
+        slot: new Date(Date.now() + 11 * 86400000).toISOString(),
+      }),
+    /approved exact output/i,
+    "unapproved variant cannot inherit original approval",
+  );
+  await db.query("update content_review_items set status='approved' where id=$1", [variant.id]);
+  const later = await allow({
+    review: variant.id,
+    sha: variant.output,
+    slot: new Date(Date.now() + 11 * 86400000).toISOString(),
+  });
+  equal(
+    Boolean(later.post_id),
+    true,
+    "same source permits separately authorized non-overlapping variant window",
+  );
+  const repost = (a, action, data = {}) =>
+    value("select public.model_repost_command($1,$2,$3) v", [
+      owner,
+      action,
+      JSON.stringify({ id: a.review_id, ...data }),
+    ]);
+  const prepareRepost = async (a, sha) => {
+    const reviewPath = `${owner}/${a.review_id}/video.mp4`,
+      publishPath = `${owner}/model-review/${a.review_id}/${sha}.mp4`;
+    await db.query(
+      "insert into storage.objects(bucket_id,name) values('content-review',$1),('ig-publish',$2)",
+      [reviewPath, publishPath],
+    );
+    return repost(a, "prepare", { sha256: sha, storage_path: publishPath });
+  };
+  const scheduleRepost = (a, shaSlot = slot) =>
+    repost(a, "schedule", {
+      confirmation: "SCHEDULE",
+      publish_mode: "normal",
+      ig_user_id: "12300",
+      scheduled_for: shaSlot,
+    });
+  await rejects(
+    () =>
+      repost(authorized, "prepare", {
+        sha256: origin.output,
+        storage_path: `${owner}/model-review/${authorized.review_id}/${origin.output}.mp4`,
+      }),
+    /copied files missing/i,
+    "metadata-only approval cannot create a post without new copies",
+  );
+  await db.query(
+    "update content_review_items set caption='Unapproved changed caption' where id=$1",
+    [authorized.review_id],
+  );
+  await rejects(
+    () => prepareRepost(authorized, origin.output),
+    /approved review changed/i,
+    "changed clone caption cannot be prepared",
+  );
+  await db.query(
+    "update content_review_items set caption='Approved intentional repost caption' where id=$1",
+    [authorized.review_id],
+  );
+  await db.query(
+    "update ig_connections set ig_user_id='99999' where user_id=$1 and destination='kiikii'",
+    [owner],
+  );
+  await rejects(
+    () =>
+      repost(authorized, "prepare", {
+        sha256: origin.output,
+        storage_path: `${owner}/model-review/${authorized.review_id}/${origin.output}.mp4`,
+      }),
+    /account not ready/i,
+    "changed Instagram account cannot consume approved copies",
+  );
+  await db.query(
+    "update ig_connections set ig_user_id='12300' where user_id=$1 and destination='kiikii'",
+    [owner],
+  );
+  const prepared = await prepareRepost(authorized, origin.output);
+  equal(prepared.post_id, authorized.post_id, "authorized prepare creates exact preallocated post");
+  equal(
+    (await repost(authorized, "prepare", {})).post_id,
+    authorized.post_id,
+    "repeat prepare reuses same post without another publication",
+  );
+  equal(
+    await value("select publish_post_id::text v from content_review_items where id=$1", [
+      origin.id,
+    ]),
+    origin.post,
+    "original review linkage remains untouched",
+  );
+  equal(
+    await value("select status v from content_posts where id=$1", [origin.post]),
+    "published",
+    "original post remains published",
+  );
+  equal(
+    await value(
+      "select count(*)::int v from content_publications where content_post_id=$1 and channel='story'",
+      [authorized.post_id],
+    ),
+    1,
+    "fresh approved staging retains rotating Story policy",
+  );
+  equal(
+    await value("select media_sha256 v from content_posts where id=$1", [authorized.post_id]),
+    origin.output,
+    "exact bytes keep their real original hash",
+  );
+  for (const patch of [
+    "content_type='carousel'",
+    "primary_media_storage_paths=array['borrowed.mp4']",
+    "cover_storage_path='borrowed.jpg'",
+  ])
+    await rejects(
+      () => db.query(`update content_posts set ${patch} where id=$1`, [authorized.post_id]),
+      /approval/i,
+      "Reel authorization cannot become an alternate-media or borrowed-path post",
+    );
+  await rejects(
+    () =>
+      db.query("update content_posts set repost_authorization_id=null where id=$1", [
+        authorized.post_id,
+      ]),
+    /identity is immutable/i,
+    "authorization cannot be detached",
+  );
+  await rejects(
+    () =>
+      db.query(
+        "insert into content_posts(id,user_id,post_key,title,caption,destination,target_ig_user_id,status,repost_authorization_id,media_sha256) values($1,$2,'fake-reuse','Fake','Fake','kiikii','12300','approved',$3,$4)",
+        [crypto.randomUUID(), owner, authId, origin.output],
+      ),
+    /approval/i,
+    "authorization cannot be borrowed by another post ID",
+  );
+  await rejects(
+    () => scheduleRepost(authorized, new Date(Date.now() + 12 * 86400000).toISOString()),
+    /exact schedule/i,
+    "operator cannot silently retarget approved slot",
+  );
+  await scheduleRepost(authorized);
+  equal(
+    (await scheduleRepost(authorized)).post_id,
+    authorized.post_id,
+    "repeat schedule is idempotent",
+  );
+  const sameDaySlot = new Date(Date.parse(slot) + 6 * 3600000).toISOString();
+  const sameDay = await allow({ slot: sameDaySlot });
+  await prepareRepost(sameDay, origin.output);
+  await rejects(
+    () => scheduleRepost(sameDay, sameDaySlot),
+    /daily posting limit/i,
+    "explicit source reuse does not bypass the ordinary daily posting limit",
+  );
+  await command("unschedule", { id: authorized.review_id, revision: 1 });
+  equal(
+    await value("select status v from content_posts where id=$1", [authorized.post_id]),
+    "approved",
+    "existing unschedule returns an untouched authorized post to approval",
+  );
+  await scheduleRepost(sameDay, sameDaySlot);
+  equal(
+    await value("select status v from content_posts where id=$1", [sameDay.post_id]),
+    "scheduled",
+    "unscheduling releases the daily slot for another approved authorization",
+  );
+  await command("unschedule", { id: sameDay.review_id, revision: 1 });
+  await command("cancel", { id: sameDay.review_id, revision: 1 });
+  equal(
+    await value("select state v from content_dedupe.repost_authorizations where id=$1", [
+      sameDay.authorization_id,
+    ]),
+    "revoked",
+    "existing cancel permanently revokes an unattempted authorized post",
+  );
+  await rejects(
+    () => repost(sameDay, "prepare", {}),
+    /revoked/i,
+    "cancelled permission cannot prepare another post",
+  );
+  await scheduleRepost(authorized);
+  equal(
+    await value("select status v from content_posts where id=$1", [authorized.post_id]),
+    "scheduled",
+    "untouched authorization can be rescheduled only to its original exact slot",
+  );
+  equal(
+    await value(
+      "select post_id::text v from content_dedupe.claims where owner=$1 and source_id=$2 and target_ig_user_id='12300'",
+      [owner, reuseSource],
+    ),
+    origin.post,
+    "original source claim is never replaced",
+  );
+  const ordinaryDuplicate = await review({ output: origin.output });
+  await rejects(
+    () => prepare(ordinaryDuplicate),
+    /unique|duplicate/i,
+    "ordinary exact-byte duplicate index remains active",
+  );
+  await db.query("update content_review_items set revision=revision+1 where id=$1", [variant.id]);
+  await rejects(
+    () => prepareRepost(later, variant.output),
+    /approved review changed/i,
+    "source review changes invalidate a prepared approval",
+  );
+  await db.query("update content_review_items set revision=revision-1 where id=$1", [variant.id]);
+  await prepareRepost(later, variant.output);
+  await scheduleRepost(later, later.scheduled_for);
+  // Move only isolated fixture time forward, retaining the exact auth/post binding.
+  await db.query(
+    "update content_dedupe.repost_authorizations set scheduled_for=now()-interval '1 minute',expires_at=now()+interval '239 minutes' where id=$1",
+    [authId],
+  );
+  await db.query(
+    "update content_posts set scheduled_for=(select scheduled_for from content_dedupe.repost_authorizations where id=$2) where id=$1",
+    [authorized.post_id, authId],
+  );
+  const reuseClaim = await value("select public.claim_due_content_post_v2($1,$2) v", [
+    authorized.post_id,
+    owner,
+  ]);
+  equal(
+    reuseClaim.post_id,
+    authorized.post_id,
+    "existing cloud worker claims authorized repost normally",
+  );
+  const reusePublication = await value(
+    "select id v from content_publications where content_post_id=$1 and channel='reel'",
+    [authorized.post_id],
+  );
+  const writeReuse = (pub, post = {}) =>
+    value("select public.write_content_publish_state($1,$2,$3,$4,$5,null,'{}') v", [
+      authorized.post_id,
+      reuseClaim.lease_token,
+      reusePublication,
+      JSON.stringify(pub),
+      JSON.stringify(post),
+    ]);
+  equal(
+    await writeReuse({ external_action_started_at: new Date().toISOString() }),
+    true,
+    "first external intent atomically consumes authorization",
+  );
+  equal(
+    await value("select state v from content_dedupe.repost_authorizations where id=$1", [authId]),
+    "consumed",
+    "consumption persists before external network action",
+  );
+  await db.query(
+    "update content_dedupe.repost_authorizations set scheduled_for=now()-interval '30 seconds',expires_at=now()+interval '239 minutes 30 seconds' where id=$1",
+    [later.authorization_id],
+  );
+  await db.query(
+    "update content_posts set scheduled_for=(select scheduled_for from content_dedupe.repost_authorizations where id=$2) where id=$1",
+    [later.post_id, later.authorization_id],
+  );
+  const laterClaim = await value("select public.claim_due_content_post_v2($1,$2) v", [
+    later.post_id,
+    owner,
+  ]);
+  const laterPublication = await value(
+    "select id v from content_publications where content_post_id=$1 and channel='reel'",
+    [later.post_id],
+  );
+  await rejects(
+    () =>
+      value("select public.write_content_publish_state($1,$2,$3,$4,'{}',null,'{}') v", [
+        later.post_id,
+        laterClaim.lease_token,
+        laterPublication,
+        JSON.stringify({ external_action_started_at: new Date().toISOString() }),
+      ]),
+    /requires reconciliation/i,
+    "already-queued later variant cannot send past an unresolved earlier attempt",
+  );
+  equal(
+    await value("select state v from content_dedupe.repost_authorizations where id=$1", [
+      later.authorization_id,
+    ]),
+    "reserved",
+    "failed later intent does not consume permission or create a network intent",
+  );
+  await rejects(
+    () => allow({ slot: new Date(Date.now() + 12 * 86400000).toISOString() }),
+    /requires reconciliation/i,
+    "ambiguous prior send blocks another authorization",
+  );
+  await rejects(
+    () =>
+      db.query("update content_publications set external_action_started_at=null where id=$1", [
+        reusePublication,
+      ]),
+    /reset|consumed|duplicate/i,
+    "unknown external outcome cannot reset intent",
+  );
+  await rejects(
+    () => db.query("delete from content_posts where id=$1", [authorized.post_id]),
+    /attempted|delete|consumed/i,
+    "consumed authorization history cannot be deleted",
+  );
+  equal(
+    await writeReuse(
+      {
+        status: "published",
+        platform_media_id: "verified-repost-receipt",
+        published_ig_user_id: "12300",
+        published_at: new Date().toISOString(),
+      },
+      { status: "published", published_at: new Date().toISOString() },
+    ),
+    true,
+    "same-post receipt can complete already-consumed authorization",
+  );
+  equal(
+    await value("select state v from content_dedupe.repost_authorizations where id=$1", [authId]),
+    "consumed",
+    "successful receipt never resets permission",
+  );
+  await rejects(
+    () => db.query("update content_posts set status='scheduled' where id=$1", [authorized.post_id]),
+    /restarted|duplicate|attempted/i,
+    "published repost cannot restart",
+  );
+  await db.query(
+    "update content_dedupe.repost_authorizations set scheduled_for=now()-interval '5 hours',expires_at=now()-interval '1 hour' where id=$1",
+    [later.authorization_id],
+  );
+  await rejects(
+    () => repost(later, "prepare", {}),
+    /expired/i,
+    "expired unused permission cannot prepare or refresh itself",
+  );
+  console.log(`PASS intentional repost authorization: ${checks - beforeReposts} assertions`);
+
   console.log(
     `PASS source duplicate guard: ${dedupeChecks} assertions; Story policy: ${checks - dedupeChecks} assertions`,
   );
