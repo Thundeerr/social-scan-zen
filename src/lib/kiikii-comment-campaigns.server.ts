@@ -11,8 +11,9 @@ type Event = ReturnType<typeof websiteCommentEvents>[number];
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 const configured = () => Boolean(process.env.INSTAGRAM_WEBHOOK_APP_SECRET || process.env.INSTAGRAM_APP_SECRET);
 
-async function campaignFor(user: string) {
-  return checked(await db.from("ig_comment_campaigns").select("*").eq("user_id", user).eq("media_id", CAMPAIGN_MEDIA_ID).maybeSingle());
+async function campaignFor(user: string, mediaId: string) {
+  if (!/^[0-9]{1,40}$/.test(mediaId)) throw new Error("Invalid campaign media ID.");
+  return checked(await db.from("ig_comment_campaigns").select("*").eq("user_id", user).eq("media_id", mediaId).maybeSingle());
 }
 async function noteError(id: string, code: string) {
   console.error("[kiikii-comment-campaign]", code);
@@ -20,25 +21,26 @@ async function noteError(id: string, code: string) {
   const result = await db.from("ig_comment_campaigns").update({ last_error_code: code, last_error_at: new Date().toISOString() }).eq("id", id);
   if (result.error) console.error("[kiikii-comment-campaign] status_write_failed");
 }
-async function ownReel(token: string) {
+async function ownReel(token: string, mediaId: string) {
   const profile = await graph("me?fields=user_id,username", token);
   if (String(profile.user_id) !== KIIKII_ID || profile.username?.toLowerCase() !== "kiikii.bat")
     throw new Error("Meta returned a different Instagram account.");
-  const raw = await commentGraph(`${CAMPAIGN_MEDIA_ID}?fields=id,owner,caption,permalink,media_product_type`, token);
+  const raw = await commentGraph(`${mediaId}?fields=id,owner,caption,permalink,media_product_type`, token);
   const parsed = verifiedMediaSchema.safeParse(raw);
-  if (!parsed.success || parsed.data.id !== CAMPAIGN_MEDIA_ID || raw.media_product_type !== "REELS" ||
+  if (!parsed.success || parsed.data.id !== mediaId || raw.media_product_type !== "REELS" ||
     ![KIIKII_ID, String(profile.id)].includes(parsed.data.owner.id))
     throw new Error("Could not verify the selected Kiikii reel.");
 }
 
 /** Called only by the signature-verified webhook or the authenticated owner catch-up. */
-export async function processCampaignEvents(events: Event[], source: "webhook" | "catchup" | "poll") {
+async function processCampaignGroup(events: Event[], source: "webhook" | "catchup" | "poll") {
   const outcome = { complete: true, deliveryFailed: false };
-  const targeted = events.filter((event) => event.media === CAMPAIGN_MEDIA_ID);
-  if (!targeted.length) return outcome;
+  const mediaId = events[0]?.media;
+  if (!mediaId) return outcome;
+  const targeted = events;
   const dm = checked(await db.from("ig_dm_redirect_settings").select("user_id,mode").eq("receiver_id", KIIKII_ID).maybeSingle());
   if (!dm) return outcome;
-  const campaign = await campaignFor(dm.user_id);
+  const campaign = await campaignFor(dm.user_id, mediaId);
   if (!campaign) return outcome;
   if (source === "webhook") {
     checked(await db.from("ig_comment_campaigns").update({ last_webhook_at: new Date().toISOString() }).eq("id", campaign.id));
@@ -51,6 +53,7 @@ export async function processCampaignEvents(events: Event[], source: "webhook" |
       throw new Error("Keep the old DM responder paused and check Instagram access.");
     let mediaVerified = false;
     for (const event of targeted) {
+      if (campaign.test_username && event.username !== campaign.test_username) continue;
       stage = "receipt_lookup_failed";
       const messageHash = hash(`comment:${event.comment}`);
       const existing = checked(await db.from("ig_dm_redirect_receipts").select("message_hash").eq("user_id", dm.user_id).eq("message_hash", messageHash).maybeSingle());
@@ -59,18 +62,18 @@ export async function processCampaignEvents(events: Event[], source: "webhook" |
       const parsed = verifiedCommentSchema.safeParse(await commentGraph(`${event.comment}?fields=id,text,timestamp,from,media,parent_id,hidden`, c.page_access_token));
       if (!parsed.success) continue;
       const v = parsed.data, time = Date.parse(v.timestamp);
-      if (v.id !== event.comment || v.media.id !== CAMPAIGN_MEDIA_ID ||
+      if (v.id !== event.comment || v.media.id !== mediaId ||
         (v.from.id !== undefined && v.from.id !== event.sender) || v.from.username.toLowerCase() !== event.username ||
         v.parent_id || v.hidden || v.text.trim() !== "<3" || !Number.isFinite(time) ||
         time < Date.parse(campaign.starts_at) || time < Date.now() - PRIVATE_REPLY_WINDOW_MS || time > Date.now() + 300_000) continue;
       if (!mediaVerified) {
         stage = "media_verification_failed";
-        await ownReel(c.page_access_token);
+        await ownReel(c.page_access_token, mediaId);
         mediaVerified = true;
       }
       stage = "reservation_failed";
       const reservation = checked(await db.rpc("ig_comment_campaign_reserve", {
-        p_receiver: KIIKII_ID, p_media: CAMPAIGN_MEDIA_ID, p_sender: event.sender, p_comment: event.comment,
+        p_receiver: KIIKII_ID, p_media: mediaId, p_sender: event.sender, p_comment: event.comment,
         p_event_at: new Date(time).toISOString(), p_username: v.from.username.toLowerCase(), p_text: v.text.trim(),
       }));
       if (!reservation?.send) continue;
@@ -94,6 +97,18 @@ export async function processCampaignEvents(events: Event[], source: "webhook" |
   return outcome;
 }
 
+// Only explicit owner-scoped DB campaigns opt reels in. Webhooks and worker
+// requests cannot create or retarget campaigns. Unknown reels are ignored.
+export async function processCampaignEvents(events: Event[], source: "webhook" | "catchup" | "poll") {
+  const outcome = { complete: true, deliveryFailed: false };
+  for (const mediaId of new Set(events.map((event) => event.media))) {
+    const result = await processCampaignGroup(events.filter((event) => event.media === mediaId), source);
+    outcome.complete &&= result.complete;
+    outcome.deliveryFailed ||= result.deliveryFailed;
+  }
+  return outcome;
+}
+
 export async function ingestCampaignComments(body: unknown) {
   await processCampaignEvents(websiteCommentEvents(body), "webhook");
 }
@@ -106,11 +121,15 @@ async function accountSubscriptions(token: string) {
   return [...new Set<string>(response.data.flatMap((entry: { subscribed_fields: unknown[] }) => entry.subscribed_fields.filter((value): value is string => typeof value === "string")))];
 }
 
-export async function campaignOperator(user: string, action: "status" | "enable" | "pause" | "check" | "catchup") {
+export async function campaignOperator(user: string, action: "status" | "enable" | "pause" | "check" | "catchup", mediaId = CAMPAIGN_MEDIA_ID) {
   const roles = checked(await db.from("user_roles").select("role").eq("user_id", user));
   if (!roles?.some((role) => ["owner", "cofounder"].includes(role.role))) throw new Error("Not authorized");
-  const campaign = await campaignFor(user);
-  if (!campaign) return { campaign: null, ready: false, accountSubscribedFields: null, receipts: [], permalink: CAMPAIGN_PERMALINK };
+  const campaign = await campaignFor(user, mediaId);
+  if (!campaign) return { campaign: null, ready: false, accountSubscribedFields: null, receipts: [], permalink: undefined };
+  const publication = checked(await db.from("content_publications").select("permalink")
+    .eq("content_post_id", campaign.content_post_id).eq("channel", "reel").eq("status", "published")
+    .eq("platform_media_id", mediaId).eq("published_ig_user_id", KIIKII_ID).maybeSingle());
+  const permalink = publication?.permalink ?? (mediaId === CAMPAIGN_MEDIA_ID ? CAMPAIGN_PERMALINK : undefined);
   const dm = checked(await db.from("ig_dm_redirect_settings").select("mode").eq("user_id", user).maybeSingle());
   const c = await connection(user);
   const ready = dm?.mode === "off" && redirectConnectionReady(c) && c.granted_scopes.includes(COMMENT_SCOPE) && configured();
@@ -119,7 +138,7 @@ export async function campaignOperator(user: string, action: "status" | "enable"
   if (["enable", "check", "catchup"].includes(action)) {
     if (!ready || !c) throw new Error("Pause the old DM responder and check the Kiikii connection.");
     try {
-      await ownReel(c.page_access_token);
+      await ownReel(c.page_access_token, mediaId);
       subscribedFields = await accountSubscriptions(c.page_access_token);
       if (action === "enable") {
         if (!subscribedFields.includes("comments") || !subscribedFields.includes("messages")) {
@@ -135,9 +154,9 @@ export async function campaignOperator(user: string, action: "status" | "enable"
         if (!campaign.enabled) throw new Error("Enable this reel's campaign before checking earlier comments.");
         if (!campaign.backfill_complete_at) {
           const suffix = campaign.backfill_cursor ? `&after=${encodeURIComponent(campaign.backfill_cursor)}` : "";
-          const page = await graph(`${CAMPAIGN_MEDIA_ID}/comments?fields=id,from,parent_id,hidden&limit=10${suffix}`, c.page_access_token);
+          const page = await graph(`${mediaId}/comments?fields=id,from,parent_id,hidden&limit=10${suffix}`, c.page_access_token);
           if (!Array.isArray(page.data) || page.data.length > 10) throw new Error("Invalid comment page.");
-          const events = websiteCommentEvents({ object: "instagram", entry: [{ id: KIIKII_ID, changes: page.data.map((item: Record<string, unknown>) => ({ field: "comments", value: { ...item, media: { id: CAMPAIGN_MEDIA_ID } } })) }] });
+          const events = websiteCommentEvents({ object: "instagram", entry: [{ id: KIIKII_ID, changes: page.data.map((item: Record<string, unknown>) => ({ field: "comments", value: { ...item, media: { id: mediaId } } })) }] });
           const next = page.paging?.next ? page.paging?.cursors?.after : null;
           const seen: string[] = campaign.backfill_cursor_hashes ?? [];
           if (page.paging?.next && (typeof next !== "string" || !next || next.length > 4096 || seen.includes(hash(next)))) throw new Error("Invalid or repeated pagination cursor.");
@@ -153,17 +172,17 @@ export async function campaignOperator(user: string, action: "status" | "enable"
       throw new Error("Could not finish the campaign operation. Check Instagram access and try the read-only check.");
     }
   }
-  const current = await campaignFor(user);
+  const current = await campaignFor(user, mediaId);
   const receipts = checked(await db.from("ig_dm_redirect_receipts").select("received_at,status,error_code")
-    .eq("user_id", user).eq("campaign_media_id", CAMPAIGN_MEDIA_ID).order("received_at", { ascending: false }).limit(20));
-  return { ready, permalink: CAMPAIGN_PERMALINK, accountSubscribedFields: subscribedFields, receipts: receipts ?? [],
-    campaign: current ? { enabled: current.enabled, reply: current.reply_text, lastWebhookAt: current.last_webhook_at,
+    .eq("user_id", user).eq("campaign_media_id", mediaId).order("received_at", { ascending: false }).limit(20));
+  return { ready, permalink, accountSubscribedFields: subscribedFields, receipts: receipts ?? [],
+    campaign: current ? { enabled: current.enabled, testUsername: current.test_username ?? null, reply: current.reply_text, lastWebhookAt: current.last_webhook_at,
       lastDeliveryAt: current.last_delivery_at, lastError: current.last_error_code, lastCatchupAt: current.last_catchup_at,
       lastPollCompletedAt: current.last_poll_completed_at ?? null, lastPollError: current.last_poll_error ?? null,
       backfillComplete: Boolean(current.backfill_complete_at), backfillHasMore: Boolean(current.backfill_cursor) } : null };
 }
 
-/** Fixed campaign only. The existing worker credential cannot enable or retarget it. */
+/** One DB-selected configured campaign per poll. Request bodies cannot retarget it. */
 export async function campaignPoll(request: Request) {
   const respond = (body: unknown, status = 200) => Response.json(body, { status, headers: { "Cache-Control": "no-store" } });
   if (request.method !== "POST") return respond({ ok: false }, 405);
@@ -176,9 +195,16 @@ export async function campaignPoll(request: Request) {
     if (!claim?.authorized) return respond({ ok: false }, 401);
     if (!claim.claimed) return respond({ ok: true, processed: false, reason: claim.reason, lastSuccessfulPollAt: claim.lastSuccessfulPollAt ?? null });
     lease = claim.lease;
+    failure = "invalid_campaign";
+    const mediaId = claim.mediaId;
+    if (claim.userId !== "e4ee414f-fbb6-4f82-b5fc-22d74ed6b3cc" ||
+      typeof mediaId !== "string" || !/^[0-9]{1,40}$/.test(mediaId)) throw new Error("Invalid claimed campaign");
+    const campaign = await campaignFor(claim.userId, mediaId);
+    if (!campaign?.enabled || campaign.id !== claim.campaignId) throw new Error("Claimed campaign changed");
+    failure = "poll_failed";
     const c = await connection("e4ee414f-fbb6-4f82-b5fc-22d74ed6b3cc");
     if (!redirectConnectionReady(c) || !c.granted_scopes.includes(COMMENT_SCOPE)) throw new Error("Connection not ready");
-    const base = `${CAMPAIGN_MEDIA_ID}/comments?fields=id,from,parent_id,hidden&limit=3`;
+    const base = `${mediaId}/comments?fields=id,from,parent_id,hidden&limit=3`;
     const suffix = claim.cursor ? `&after=${encodeURIComponent(claim.cursor)}` : "";
     let seen: string[] = claim.cursorHashes ?? [];
     let page;
@@ -196,7 +222,7 @@ export async function campaignPoll(request: Request) {
       failure = "invalid_cursor";
       throw new Error("Invalid pagination cursor");
     }
-    const events = websiteCommentEvents({ object: "instagram", entry: [{ id: KIIKII_ID, changes: page.data.map((item: Record<string, unknown>) => ({ field: "comments", value: { ...item, media: { id: CAMPAIGN_MEDIA_ID } } })) }] });
+    const events = websiteCommentEvents({ object: "instagram", entry: [{ id: KIIKII_ID, changes: page.data.map((item: Record<string, unknown>) => ({ field: "comments", value: { ...item, media: { id: mediaId } } })) }] });
     // Three comments bound provider calls while completing every fetched page.
     const result = await processCampaignEvents(events, "poll");
     seen = next ? [...seen, hash(next)] : [];
