@@ -624,17 +624,11 @@ export const runDiscoveryNowFn = createServerFn({ method: "POST" })
       .eq("status", "active")
       .order("last_discovery_at", { ascending: true, nullsFirst: true })
       .limit(limit);
-    const { data: locations } = await supabase
-      .from("tracked_locations")
-      .select("id")
-      .eq("created_by", userId)
-      .eq("status", "active")
-      .order("last_discovery_at", { ascending: true, nullsFirst: true })
-      .limit(limit);
+
 
     const {
       runDiscoveryForSeedAccount,
-      runDiscoveryForSeedLocation,
+
       enrichPendingCandidates,
     } = await import("@/lib/discovery-service.server");
 
@@ -643,16 +637,13 @@ export const runDiscoveryNowFn = createServerFn({ method: "POST" })
       const r = await runDiscoveryForSeedAccount(supabase, a.id);
       seeded += r.candidates;
     }
-    for (const l of locations ?? []) {
-      const r = await runDiscoveryForSeedLocation(supabase, l.id);
-      seeded += r.candidates;
-    }
+
     const enrichment = await enrichPendingCandidates(supabase, userId, 5);
 
     return {
       seeded_candidates: seeded,
       accounts_scanned: (accounts ?? []).length,
-      locations_scanned: (locations ?? []).length,
+      locations_scanned: 0,
       enriched: enrichment.enriched,
     };
   });

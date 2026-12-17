@@ -15,7 +15,7 @@ import type { Database } from "@/integrations/supabase/types";
 import {
   getInstagramProviderFromEnv,
   describeProviderRequest,
-  describeLocationProviderRequest,
+  expandNewPosts,
   type ProviderPost,
 } from "./instagram-provider.server";
 
@@ -69,7 +69,7 @@ export type BudgetStatus = {
   remaining: number;
   percentUsed: number;
   periodStart: string; // ISO — first day of current month, UTC
-  periodEnd: string;   // ISO — first day of next month, UTC (exclusive)
+  periodEnd: string; // ISO — first day of next month, UTC (exclusive)
   exhausted: boolean;
   warning: boolean;
   /** Shared-pool usage in the last 24h / 7d across all operators. */
@@ -77,7 +77,6 @@ export type BudgetStatus = {
   last7d: number;
   /** Per-operator breakdown of the shared pool for the current period. */
   byOperator: { user_id: string | null; name: string; used: number }[];
-
 };
 
 function currentPeriod(): { start: Date; end: Date } {
@@ -138,7 +137,6 @@ export async function getBudgetStatus(db: DB): Promise<BudgetStatus> {
   };
 }
 
-
 async function logBudgetBlocked(db: DB, budget: BudgetStatus, reason: string) {
   await db.from("activity_log").insert({
     event_type: "provider_budget_blocked",
@@ -191,10 +189,32 @@ export async function executeScan(
   });
 
   try {
+    const usage = await getBudgetStatus(db);
+    if (usage.used > usage.monthlyCap) throw new Error("Provider budget exhausted");
     const provider = getInstagramProviderFromEnv();
 
     await setPhase(db, runId, "fetching", describeProviderRequest(username));
+
     const result = await provider.fetchAccount(username);
+    if (result.posts.length) {
+      const { data: known, error } = await db
+        .from("assets")
+        .select("external_id,source_url")
+        .eq("account_id", accountId)
+        .or(result.posts.map((p) => "source_url.like.*/" + p.external_id + "*").join(","));
+      if (error) throw error;
+      const budget = await getBudgetStatus(db);
+      let left = budget.remaining;
+      result.posts = await expandNewPosts(result.posts, known ?? [], async (link) => {
+        if (left-- <= 0) throw new Error("Provider budget exhausted");
+        return meteredLookup(
+          db,
+          "post_detail",
+          async () => (await provider.fetchPost(link)).result,
+          { account_id: accountId },
+        );
+      });
+    }
 
     await setPhase(
       db,
@@ -338,14 +358,11 @@ export async function executeScan(
             const handle = acct?.username ?? username;
             const displayName = acct?.display_name ?? null;
             const origin =
-              process.env.LOVABLE_PUBLISHED_URL ??
-              "https://social-scan-zen.lovable.app";
+              process.env.LOVABLE_PUBLISHED_URL ?? "https://social-scan-zen.lovable.app";
             const { sendDetectionCard } = await import("@/lib/telegram.server");
             for (const r of freshRows ?? []) {
               const reasons = Array.isArray(r.ai_reasons)
-                ? (r.ai_reasons as unknown[]).filter(
-                    (x): x is string => typeof x === "string",
-                  )
+                ? (r.ai_reasons as unknown[]).filter((x): x is string => typeof x === "string")
                 : [];
               const result = await sendDetectionCard(prefs.telegram_chat_id, {
                 assetId: r.id,
@@ -371,7 +388,6 @@ export async function executeScan(
         console.warn("[telegram] notify hook error", notifyErr);
       }
     }
-
 
     return {
       runId,
@@ -436,7 +452,7 @@ export async function executeScan(
  * prevention). Attempt count on the new run comes from
  * `consecutive_failures + 1` for the account so retries are visible.
  */
-export async function tickQueue(db: DB, maxPerTick = 3): Promise<Array<ScanOutcome | LocationScanOutcome>> {
+export async function tickQueue(db: DB, maxPerTick = 3): Promise<Array<ScanOutcome>> {
   const now = new Date().toISOString();
 
   // ---- Provider budget guard ----
@@ -447,10 +463,10 @@ export async function tickQueue(db: DB, maxPerTick = 3): Promise<Array<ScanOutco
     await logBudgetBlocked(db, budget, "autonomous tick skipped");
     return [];
   }
-  let budgetCap = Math.max(0, Math.min(maxPerTick, budget.remaining));
+  const budgetCap = Math.max(0, Math.min(maxPerTick, budget.remaining));
   if (budgetCap === 0) return [];
 
-  const outcomes: Array<ScanOutcome | LocationScanOutcome> = [];
+  const outcomes: Array<ScanOutcome> = [];
 
   // ---- Accounts pass ----
   const { data: due, error: dueErr } = await db
@@ -491,54 +507,6 @@ export async function tickQueue(db: DB, maxPerTick = 3): Promise<Array<ScanOutco
         const run = byAccount.get(acc.id);
         if (!run) continue;
         outcomes.push(await executeScan(db, run.id, acc.id, acc.username, run.attempt ?? 1));
-        budgetCap--;
-      }
-    }
-  }
-
-  if (budgetCap <= 0) return outcomes;
-
-  // ---- Locations pass ----
-  const { data: dueLoc, error: dueLocErr } = await db
-    .from("tracked_locations")
-    .select("id, location_id, name, consecutive_failures")
-    .eq("status", "active")
-    .lte("next_scan_at", now)
-    .order("next_scan_at", { ascending: true })
-    .limit(budgetCap * 3);
-  if (dueLocErr) throw dueLocErr;
-
-  if (dueLoc?.length) {
-    const shuffled = [...dueLoc].sort(() => Math.random() - 0.5);
-    const locIds = shuffled.map((l) => l.id);
-    const { data: busy } = await db
-      .from("scanner_runs")
-      .select("location_id")
-      .in("location_id", locIds)
-      .in("status", ["queued", "running"]);
-    const busyIds = new Set((busy ?? []).map((r) => r.location_id));
-    const picks = shuffled.filter((l) => !busyIds.has(l.id)).slice(0, budgetCap);
-
-    if (picks.length) {
-      const runsInsert = picks.map((l) => ({
-        status: "queued" as const,
-        location_id: l.id,
-        attempt: (l.consecutive_failures ?? 0) + 1,
-        scheduled_for: now,
-      }));
-      const { data: runs, error: runsErr } = await db
-        .from("scanner_runs")
-        .insert(runsInsert)
-        .select("id, location_id, attempt");
-      if (runsErr) throw runsErr;
-
-      const byLoc = new Map((runs ?? []).map((r) => [r.location_id, r]));
-      for (const loc of picks) {
-        const run = byLoc.get(loc.id);
-        if (!run) continue;
-        outcomes.push(
-          await executeLocationScan(db, run.id, loc.id, loc.location_id, loc.name, run.attempt ?? 1),
-        );
       }
     }
   }
@@ -592,261 +560,37 @@ export async function scanAccountNow(db: DB, accountId: string): Promise<ScanOut
   return executeScan(db, run.id, account.id, account.username, 1);
 }
 
-// ============================================================================
-// Locations — parallel scan pipeline
-// ============================================================================
-
-export type LocationScanOutcome = {
-  runId: string;
-  locationId: string; // tracked_locations.id (uuid)
-  externalLocationId: string; // Instagram numeric location id
-  name: string;
-  status: "completed" | "failed";
-  detected: number;
-  inserted: number;
-  duplicates: number;
-  error?: string;
-};
-
-export async function executeLocationScan(
+export async function meteredLookup<T>(
   db: DB,
-  runId: string,
-  locationRowId: string,
-  externalLocationId: string,
-  locationName: string,
-  attempt: number,
-): Promise<LocationScanOutcome> {
-  await db
-    .from("scanner_runs")
-    .update({
-      status: "running",
-      started_at: new Date().toISOString(),
-      phase: "connecting",
-      phase_detail: `Establishing session with provider`,
-      assets_found: 0,
-    })
-    .eq("id", runId);
-
-  await db.from("activity_log").insert({
-    event_type: "location_scan_started",
-    description: `Scanning location "${locationName}"${attempt > 1 ? ` (attempt ${attempt})` : ""}`,
-    metadata: { location_id: locationRowId, run_id: runId, attempt },
-  });
-
-  try {
-    const provider = getInstagramProviderFromEnv();
-
-    await setPhase(db, runId, "fetching", describeLocationProviderRequest(externalLocationId));
-    const result = await provider.fetchLocation(externalLocationId);
-
-    const shapeHint =
-      result.posts.length === 0
-        ? ` · keys=[${result.topLevelKeys.slice(0, 8).join(",") || "none"}]`
-        : "";
-
-    await setPhase(
-      db,
-      runId,
-      "parsing",
-      `Normalising ${result.posts.length} item${result.posts.length === 1 ? "" : "s"}${shapeHint}`,
-      { assets_found: result.posts.length },
-    );
-
-
-
-    // Sync display name if provider surfaced one and we still have the raw id.
-    if (result.name && result.name !== locationName) {
-      await db.from("tracked_locations").update({ name: result.name }).eq("id", locationRowId);
-    }
-
-    const rows = result.posts.map((p: ProviderPost) => ({
-      location_id: locationRowId,
-      account_id: null,
-      external_id: p.external_id,
-      media_type: p.media_type,
-      caption: p.caption,
-      thumbnail_url: p.thumbnail_url,
-      media_url: p.media_url,
-      source_url: p.source_url,
-      likes: p.likes,
-      comments: p.comments,
-      posted_at: p.posted_at,
-    }));
-
-    await setPhase(
-      db,
-      runId,
-      "storing",
-      `Reconciling ${rows.length} record${rows.length === 1 ? "" : "s"} against archive`,
-    );
-
-    let inserted = 0;
-    let duplicates = 0;
-    if (rows.length) {
-      const { data, error } = await db
-        .from("assets")
-        .upsert(rows, { onConflict: "location_id,external_id", ignoreDuplicates: true })
-        .select("id");
-      if (error) throw error;
-      inserted = data?.length ?? 0;
-      duplicates = rows.length - inserted;
-
-      if (duplicates > 0) {
-        const nowIso = new Date().toISOString();
-        await db
-          .from("assets")
-          .update({ last_seen_at: nowIso })
-          .eq("location_id", locationRowId)
-          .in(
-            "external_id",
-            rows.map((r) => r.external_id).filter((x): x is string => Boolean(x)),
-          );
-      }
-    }
-
-    if (inserted > 0) {
-      await db.from("activity_log").insert({
-        event_type: "asset_detected",
-        description: `Detected ${inserted} new asset${inserted === 1 ? "" : "s"} at "${locationName}"`,
-        metadata: { location_id: locationRowId, run_id: runId, inserted },
-      });
-    }
-
-    // Preserve the shape hint on legitimately-empty completed runs so we
-    // can diagnose zero-post outcomes without needing the Probe button.
-    const shapeSuffix =
-      rows.length === 0 && result.topLevelKeys.length > 0
-        ? ` · shape=[${result.topLevelKeys.slice(0, 6).join(",")}]`
-        : "";
-
-    await db
-      .from("scanner_runs")
-      .update({
-        status: "completed",
-        completed_at: new Date().toISOString(),
-        accounts_scanned: 0,
-        assets_detected: inserted,
-        assets_duplicates: duplicates,
-        assets_found: rows.length,
-        phase: "completed",
-        phase_detail:
-          inserted > 0
-            ? `${inserted} new · ${duplicates} already archived`
-            : `No new assets · ${duplicates} already archived${shapeSuffix}`,
-      })
-      .eq("id", runId);
-
-
-    await db
-      .from("tracked_locations")
-      .update({
-        last_scan_at: new Date().toISOString(),
-        next_scan_at: nextScanIso(),
-        consecutive_failures: 0,
-        last_error: null,
-      })
-      .eq("id", locationRowId);
-
-    await db.from("activity_log").insert({
-      event_type: "location_scan_completed",
-      description: `Checked "${locationName}" · ${inserted} new asset${inserted === 1 ? "" : "s"}`,
-      metadata: { location_id: locationRowId, run_id: runId, inserted, duplicates },
-    });
-
-    return {
-      runId,
-      locationId: locationRowId,
-      externalLocationId,
-      name: locationName,
-      status: "completed",
-      detected: rows.length,
-      inserted,
-      duplicates,
-    };
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    const nextAttempt = attempt + 1;
-    const willRetry = nextAttempt <= MAX_ATTEMPTS;
-
-    await db
-      .from("scanner_runs")
-      .update({
-        status: "failed",
-        completed_at: new Date().toISOString(),
-        error: message.slice(0, 500),
-        phase: "failed",
-        phase_detail: message.slice(0, 200),
-      })
-      .eq("id", runId);
-
-    await db
-      .from("tracked_locations")
-      .update({
-        consecutive_failures: attempt,
-        last_error: message.slice(0, 500),
-        next_scan_at: willRetry ? backoffIso(attempt) : nextScanIso(),
-      })
-      .eq("id", locationRowId);
-
-    await db.from("activity_log").insert({
-      event_type: willRetry ? "location_scan_retry_scheduled" : "location_scan_failed",
-      description: willRetry
-        ? `Retry scheduled for "${locationName}" (attempt ${nextAttempt})`
-        : `Location scan failed for "${locationName}"`,
-      metadata: { location_id: locationRowId, run_id: runId, error: message, attempt },
-    });
-
-    return {
-      runId,
-      locationId: locationRowId,
-      externalLocationId,
-      name: locationName,
-      status: "failed",
-      detected: 0,
-      inserted: 0,
-      duplicates: 0,
-      error: message,
-    };
-  }
-}
-
-export async function scanLocationNow(db: DB, locationRowId: string): Promise<LocationScanOutcome> {
-  const budget = await getBudgetStatus(db);
-  if (budget.exhausted) {
-    await logBudgetBlocked(db, budget, "manual location scan refused");
-    throw new Error(
-      `Monthly API budget reached (${budget.used}/${budget.monthlyCap}). Scans resume ${new Date(budget.periodEnd).toUTCString().slice(0, 16)}.`,
-    );
-  }
-
-  const { data: loc, error } = await db
-    .from("tracked_locations")
-    .select("id, location_id, name, consecutive_failures")
-    .eq("id", locationRowId)
-    .maybeSingle();
-  if (error || !loc) throw new Error("Location not found");
-
-  const { data: existing } = await db
-    .from("scanner_runs")
-    .select("id")
-    .eq("location_id", locationRowId)
-    .in("status", ["queued", "running"])
-    .limit(1);
-  if (existing && existing.length) {
-    throw new Error("Scan already in progress for this location");
-  }
-
-  const { data: run, error: runErr } = await db
+  phase: string,
+  lookup: () => Promise<T>,
+  owner: { account_id: string } | { created_by: string },
+) {
+  const { data, error } = await db
     .from("scanner_runs")
     .insert({
-      status: "queued",
-      location_id: locationRowId,
-      attempt: (loc.consecutive_failures ?? 0) + 1,
-      scheduled_for: new Date().toISOString(),
+      ...owner,
+      status: "running",
+      phase,
+      phase_detail: "IG Public Data",
+      started_at: new Date().toISOString(),
     })
     .select("id")
     .single();
-  if (runErr || !run) throw runErr ?? new Error("Failed to enqueue run");
-
-  return executeLocationScan(db, run.id, loc.id, loc.location_id, loc.name, 1);
+  if (error || !data) throw new Error("Cannot reserve provider request");
+  let ok = false;
+  try {
+    const value = await lookup();
+    ok = true;
+    return value;
+  } finally {
+    await db
+      .from("scanner_runs")
+      .update({
+        status: ok ? "completed" : "failed",
+        completed_at: new Date().toISOString(),
+        error: ok ? null : "IG Public Data lookup failed",
+      })
+      .eq("id", data.id);
+  }
 }

@@ -413,16 +413,19 @@ async function fetchProfileSummary(username: string) {
   try {
     const provider = getInstagramProviderFromEnv();
     const res = await provider.fetchAccount(username);
-    return {
-      full_name: res.display_name ?? null,
-      avatar_url: res.avatar_url ?? null,
-      captions: res.posts.slice(0, 8).map((p) => p.caption).filter((c) => c && c.length),
-      posts_count: res.posts.length || null,
-    };
+    return summaryFromProfile(res);
   } catch (err) {
     console.warn("[discovery] profile fetch failed for", username, err);
     return null;
   }
+}
+export function summaryFromProfile(res:import("./instagram-provider.server").ProviderResponse){
+    return {
+      full_name: res.display_name ?? null,
+      avatar_url: res.avatar_url ?? null,
+      captions: res.posts.slice(0, 8).map((p) => p.caption).filter((c) => c && c.length),
+      posts_count: res.total ?? res.posts.length,
+    };
 }
 
 export async function enrichCandidate(db: DB, candidateId: string) {
@@ -709,14 +712,6 @@ export async function tickDiscovery(
     .order("last_discovery_at", { ascending: true, nullsFirst: true })
     .limit(maxSeeds);
 
-  const { data: dueLocations } = await db
-    .from("tracked_locations")
-    .select("id")
-    .eq("status", "active")
-    .or(`last_discovery_at.is.null,last_discovery_at.lt.${cutoff}`)
-    .order("last_discovery_at", { ascending: true, nullsFirst: true })
-    .limit(maxSeeds);
-
   let seededCandidates = 0;
   const affectedUsers = new Set<string>();
 
@@ -724,10 +719,7 @@ export async function tickDiscovery(
     const r = await runDiscoveryForSeedAccount(db, a.id);
     seededCandidates += r.candidates;
   }
-  for (const l of dueLocations ?? []) {
-    const r = await runDiscoveryForSeedLocation(db, l.id);
-    seededCandidates += r.candidates;
-  }
+
 
   // Gather user ids that got new signals
   const { data: recent } = await db
@@ -749,6 +741,6 @@ export async function tickDiscovery(
     seeded_candidates: seededCandidates,
     enriched_candidates: enriched,
     accounts_seeded: (dueAccounts ?? []).length,
-    locations_seeded: (dueLocations ?? []).length,
+    locations_seeded: 0,
   };
 }

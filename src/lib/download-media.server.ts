@@ -7,10 +7,7 @@ type AssetForDownload = {
   media_url: string | null;
   thumbnail_url: string | null;
   source_url: string | null;
-  tracked_accounts:
-    | { username: string | null }
-    | { username: string | null }[]
-    | null;
+  tracked_accounts: { username: string | null } | { username: string | null }[] | null;
 };
 
 export type PreparedAssetDownload = {
@@ -23,17 +20,17 @@ export type PreparedAssetDownload = {
 };
 
 function firstAccount(asset: AssetForDownload) {
-  return Array.isArray(asset.tracked_accounts)
-    ? asset.tracked_accounts[0]
-    : asset.tracked_accounts;
+  return Array.isArray(asset.tracked_accounts) ? asset.tracked_accounts[0] : asset.tracked_accounts;
 }
 
 function sanitizeFilenamePart(value: string) {
-  return value
-    .replace(/^@/, "")
-    .replace(/[^a-zA-Z0-9._-]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 80) || "asset";
+  return (
+    value
+      .replace(/^@/, "")
+      .replace(/[^a-zA-Z0-9._-]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 80) || "asset"
+  );
 }
 
 function shortcodeFromUrl(url: string | null) {
@@ -67,13 +64,21 @@ function postMatchesAsset(post: ProviderPost, asset: AssetForDownload) {
   return Boolean(assetShortcode && postShortcode && assetShortcode === postShortcode);
 }
 
-async function resolveFreshMediaUrl(asset: AssetForDownload, username: string) {
+async function resolveFreshMediaUrl(asset: AssetForDownload) {
   try {
     const { getInstagramProviderFromEnv } = await import("./instagram-provider.server");
     const provider = getInstagramProviderFromEnv();
-    const latest = await provider.fetchAccount(username);
-    const fresh = latest.posts.find((post) => postMatchesAsset(post, asset));
-    if (fresh) return fresh.media_url ?? fresh.thumbnail_url ?? null;
+    if (asset.source_url) {
+      const { result } = await provider.fetchPost(
+        asset.source_url,
+        isVideoType(asset.media_type) ? "video" : "image",
+      );
+      if (
+        postMatchesAsset(result, asset) &&
+        isVideoType(result.media_type) === isVideoType(asset.media_type)
+      )
+        return result.media_url;
+    }
   } catch (error) {
     console.warn(
       "[download-media] fresh provider lookup failed; falling back to stored media URL",
@@ -116,9 +121,8 @@ export async function prepareAssetDownload(input: {
   const { asset, userId } = input;
   const username = firstAccount(asset)?.username ?? "unknown";
   let mediaUrl = asset.media_url ?? asset.thumbnail_url ?? null;
-  let fetched:
-    | { arrayBuffer: ArrayBuffer; bytes: Uint8Array; contentType: string | null }
-    | null = null;
+  let fetched: { arrayBuffer: ArrayBuffer; bytes: Uint8Array; contentType: string | null } | null =
+    null;
 
   if (mediaUrl) {
     try {
@@ -132,7 +136,7 @@ export async function prepareAssetDownload(input: {
   }
 
   if (!fetched) {
-    const freshUrl = await resolveFreshMediaUrl(asset, username);
+    const freshUrl = await resolveFreshMediaUrl(asset);
     if (!freshUrl) throw new Error("No media URL available for this asset");
     mediaUrl = freshUrl;
     fetched = await fetchMediaBytes(asset, freshUrl);

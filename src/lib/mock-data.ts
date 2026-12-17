@@ -42,7 +42,7 @@ export const kpis = {
   newAssetsToday: 34,
   lastScan: "12 min ago",
   scannerStatus: "Running",
-  apiProvider: "Instagram Looter",
+  apiProvider: "IG Public Data",
 };
 
 export const scannerHealth = {
