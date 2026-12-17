@@ -1,14 +1,14 @@
 # Reel Inbox · Windows
 
-## API fallback (2026-10-30)
+## API fallback
 
 The helper first tries the existing public extractor. If extraction or the CDN
 download fails, it asks the app for one fresh video URL through the existing
-Instagram Looter subscription. `RAPIDAPI_KEY` stays on the server; the PC only uses
+IG Public Data subscription. The inbox uses its own fixed host, independent of the scanner RAPIDAPI_HOST. `RAPIDAPI_KEY` stays on the server; the PC only uses
 its existing paired-device key. No browser session is read.
 
 The app validates the device and active item lease, resolves the exact saved
-shortcode through `/post?url=…`, rejects mismatched/image/carousel responses, and
+shortcode through POST `/api/v1/rapid/igdata/post`, rejects mismatched/image/carousel responses, and
 counts the lookup against the shared monthly API request allowance. Repeated
 requests on the same lease cannot spend again. Temporary provider/network errors
 use the existing bounded retry queue; other failures remain visible for review.

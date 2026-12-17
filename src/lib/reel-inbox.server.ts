@@ -123,7 +123,7 @@ export async function workerRequest(request: Request) {
             completed_at: new Date().toISOString(),
             phase_detail: code
               ? `Reel download fallback: ${code}${diagnostic ? ` (${diagnostic})` : ""}`
-              : "Reel download source resolved",
+              : "Reel download source resolved (IG Public Data)",
           })
           .eq("id", source.run_id);
       }

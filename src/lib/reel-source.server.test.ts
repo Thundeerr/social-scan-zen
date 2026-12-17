@@ -3,15 +3,17 @@ import { parseReelSource, resolveReelSource } from "./reel-source.server";
 
 const code = "DfF6gi4RyQu";
 const url = `https://www.instagram.com/reel/${code}/`;
+const host = "ig-public-data-api-profile-posts-engagement.p.rapidapi.com";
+const clip = { type: "video", url: "https://video.fbcdn.net/high.mp4" };
 const video = {
-  code,
-  media_type: 2,
-  caption: { text: "Original caption" },
-  user: { username: "creator" },
-  video_versions: [
-    { url: "https://video.cdninstagram.com/low.mp4", width: 480, height: 854 },
-    { url: "https://video.fbcdn.net/high.mp4", width: 1080, height: 1920 },
-  ],
+  success: true,
+  shortcode: code,
+  url,
+  type: "video",
+  product_type: "clips",
+  caption: "Original caption",
+  owner: { username: "creator" },
+  media: [clip],
 };
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -19,57 +21,47 @@ afterEach(() => {
 });
 
 describe("exact Reel source", () => {
-  it("selects the best video rendition and bounded caption metadata", () => {
-    expect(parseReelSource({ data: { items: [video] } }, code)).toEqual({
-      url: "https://video.fbcdn.net/high.mp4",
+  it.each([url, url.replace("/reel/", "/p/")])("matches %s", (link) => {
+    expect(parseReelSource({ ...video, url: link }, code)).toEqual({
+      url: clip.url,
       metadata: { title: "Original caption", creator: "creator" },
     });
   });
-  it("supports the GraphQL single-video response", () => {
+  it("bounds metadata", () => {
     expect(
-      parseReelSource(
-        {
-          data: {
-            xdt_shortcode_media: {
-              shortcode: code,
-              __typename: "GraphVideo",
-              is_video: true,
-              video_url: "https://video.cdninstagram.com/a.mp4",
-              edge_media_to_caption: { edges: [{ node: { text: "Caption" } }] },
-              owner: { username: "test" },
-            },
-          },
-        },
-        code,
-      ).metadata.title,
-    ).toBe("Caption");
+      parseReelSource({ ...video, caption: "a".repeat(900) }, code).metadata.title,
+    ).toHaveLength(500);
   });
   it.each([
-    { ...video, code: "DifferentCode" },
-    { ...video, user: { is_private: true } },
-    { ...video, video_versions: [{ url: "https://cdninstagram.com.evil.test/video.mp4" }] },
-    { ...video, video_versions: [{ url: "http://video.fbcdn.net/a.mp4" }] },
-    { ...video, video_versions: [{ url: "https://user:pass@video.fbcdn.net/a.mp4" }] },
-    { ...video, video_versions: [{ url: "https://127.0.0.1/a.mp4" }] },
-    { ...video, video_versions: [{ url: "https://video.fbcdn.net:8443/a.mp4" }] },
-  ])("rejects mismatched, private or unsafe results", (value) => {
-    expect(() => parseReelSource(value, code)).toThrow("unavailable");
+    { shortcode: "DifferentCode" },
+    { success: false },
+    { partial: true },
+    { url: url.replace(code, "OtherCode") },
+    { url: "https://evil.test/reel/" + code },
+    { owner: { is_private: true } },
+    { is_private: true },
+    { media: [] },
+    { media: [{ ...clip, shortcode: "OtherCode" }] },
+    ...[
+      "https://cdninstagram.com.evil.test/a",
+      "http://video.fbcdn.net/a",
+      "https://user:pass@video.fbcdn.net/a",
+      "https://127.0.0.1/a",
+      "https://video.fbcdn.net:8443/a",
+    ].map((url) => ({ media: [{ ...clip, url }] })),
+  ])("rejects unsafe or incomplete results %#", (override) => {
+    expect(() => parseReelSource({ ...video, ...override }, code)).toThrow("unavailable");
   });
-  it.each([
-    { ...video, media_type: 1 },
-    { ...video, media_type: 8, carousel_media: [video] },
-    { ...video, __typename: "GraphSidecar" },
-  ])("rejects images and carousel children", (value) => {
-    expect(() => parseReelSource(value, code)).toThrow("unsupported");
-  });
-  it("does not use an unrelated recommendation or thumbnail", () => {
+  it("ignores recommendations", () => {
     expect(() => parseReelSource({ recommendations: [video] }, code)).toThrow("unavailable");
-    expect(() =>
-      parseReelSource(
-        { ...video, video_versions: [], thumbnail_url: "https://video.fbcdn.net/photo.jpg" },
-        code,
-      ),
-    ).toThrow("unavailable");
+  });
+  it.each([
+    { type: "image" },
+    { type: "carousel" },
+    { media: [clip, clip] },
+    { media: [{ type: "image" }] },
+  ])("rejects non-single videos %#", (override) => {
+    expect(() => parseReelSource({ ...video, ...override }, code)).toThrow("unsupported");
   });
 });
 
@@ -85,16 +77,20 @@ describe("provider request", () => {
     expect((await resolveReelSource(url, code)).metadata.creator).toBe("creator");
     expect(fetcher).toHaveBeenCalledTimes(1);
     const [target, init] = fetcher.mock.calls[0];
-    expect(target.origin).toBe("https://instagram-looter2.p.rapidapi.com");
-    expect(target.pathname).toBe("/post");
-    expect(target.searchParams.get("url")).toBe(url);
+    expect(target.origin).toBe("https://" + host);
+    expect(target.pathname).toBe("/api/v1/rapid/igdata/post");
+    expect(target.search).toBe("");
+    expect(init.method).toBe("POST");
+    expect(JSON.parse(init.body)).toEqual({ url });
+    expect(init.headers["x-rapidapi-host"]).toBe(host);
+    expect(init.headers["x-rapidapi-key"]).toBe("test-key-never-returned");
     expect(init.redirect).toBe("manual");
   });
-  it("does not send a key to an unconfigured host or caller URL", async () => {
+  it("does not send a key to a missing key or caller URL", async () => {
     configure();
     const fetcher = vi.fn();
     vi.stubGlobal("fetch", fetcher);
-    vi.stubEnv("RAPIDAPI_HOST", "evil.test");
+    vi.stubEnv("RAPIDAPI_KEY", " ");
     await expect(resolveReelSource(url, code)).rejects.toThrow("setup");
     await expect(resolveReelSource("https://evil.test/reel/ABCDE/", code)).rejects.toThrow();
     expect(fetcher).not.toHaveBeenCalled();
@@ -148,7 +144,7 @@ describe("provider request", () => {
     });
     expect(fetcher).toHaveBeenCalledTimes(1);
     expect(fetcher.mock.calls[0][1].redirect).toBe("manual");
-    expect(fetcher.mock.calls[0][0].origin).toBe("https://instagram-looter2.p.rapidapi.com");
+    expect(fetcher.mock.calls[0][0].origin).toBe("https://" + host);
   });
   it("preserves the HTTP diagnostic if response-body cleanup fails", async () => {
     configure();

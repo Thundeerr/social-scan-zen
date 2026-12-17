@@ -88,11 +88,10 @@ async function accessFailure(response: Response): Promise<AccessFailure | undefi
   }
 }
 
+const REEL_HOST = "ig-public-data-api-profile-posts-engagement.p.rapidapi.com";
+
 export function reelProviderConfigured() {
-  return (
-    Boolean(process.env.RAPIDAPI_KEY) &&
-    process.env.RAPIDAPI_HOST === "instagram-looter2.p.rapidapi.com"
-  );
+  return Boolean(process.env.RAPIDAPI_KEY?.trim());
 }
 
 function allowedVideoUrl(value: unknown): value is string {
@@ -113,82 +112,56 @@ function allowedVideoUrl(value: unknown): value is string {
   }
 }
 
-// Match the requested Reel, never an adjacent recommendation or carousel child.
+// IG Public Data returns a single post at the root. Never search recommendations.
 export function parseReelSource(payload: unknown, shortcode: string) {
-  const stack: unknown[] = [payload];
-  let visited = 0;
-  while (stack.length && visited++ < 500) {
-    const value = stack.pop();
-    if (Array.isArray(value)) {
-      stack.push(...value.slice(0, 50));
-      continue;
-    }
-    const item = record(value);
-    if (!item) continue;
-    if (item.shortcode === shortcode || item.code === shortcode) {
-      if (
-        item.media_type === 8 ||
-        item.__typename === "GraphSidecar" ||
-        item.carousel_media ||
-        item.edge_sidecar_to_children
-      ) {
-        throw new ReelSourceError("unsupported");
-      }
-      const owner = record(item.owner) ?? record(item.user);
-      if (owner?.is_private === true) throw new ReelSourceError("unavailable");
-      if (!(item.is_video === true || item.media_type === 2 || item.__typename === "GraphVideo")) {
-        throw new ReelSourceError("unsupported");
-      }
-      const versions = Array.isArray(item.video_versions) ? item.video_versions : [];
-      const candidates = versions.map(record).filter((v): v is RecordValue => Boolean(v));
-      if (item.video_url)
-        candidates.push({ url: item.video_url, width: item.width, height: item.height });
-      const selected = candidates
-        .filter((v) => allowedVideoUrl(v.url))
-        .sort(
-          (a, b) =>
-            (Number(b.width) || 0) * (Number(b.height) || 0) -
-            (Number(a.width) || 0) * (Number(a.height) || 0),
-        )[0];
-      if (!selected) throw new ReelSourceError("unavailable");
-      const edges = record(item.edge_media_to_caption)?.edges;
-      const edgeCaption = Array.isArray(edges) ? record(record(edges[0])?.node)?.text : null;
-      const caption = typeof item.caption === "string" ? item.caption : record(item.caption)?.text;
-      return {
-        url: selected.url as string,
-        metadata: {
-          title: String(caption || edgeCaption || "Instagram Reel").slice(0, 500),
-          creator: String(owner?.username || "").slice(0, 200),
-        },
-      };
-    }
-    // Only descend response wrappers, not arbitrary profile feeds or recommendations.
-    for (const key of [
-      "data",
-      "items",
-      "media",
-      "graphql",
-      "shortcode_media",
-      "xdt_shortcode_media",
-      "node",
-    ]) {
-      if (item[key]) stack.push(item[key]);
-    }
+  const post = record(payload);
+  const owner = record(post?.owner);
+  if (
+    post?.success !== true ||
+    post.partial === true ||
+    post.shortcode !== shortcode ||
+    post.is_private === true ||
+    owner?.is_private === true ||
+    typeof post.url !== "string"
+  )
+    throw new ReelSourceError("unavailable");
+  try {
+    if (canonicalReel(post.url).shortcode !== shortcode) throw new Error();
+  } catch {
+    throw new ReelSourceError("unavailable");
   }
-  throw new ReelSourceError("unavailable");
+  if (post.type !== "video" || post.product_type === "carousel_container")
+    throw new ReelSourceError("unsupported");
+  if (!Array.isArray(post.media) || !post.media.length) throw new ReelSourceError("unavailable");
+  const video = record(post.media[0]);
+  if (post.media.length !== 1 || video?.type !== "video") throw new ReelSourceError("unsupported");
+  if ((video.shortcode != null && video.shortcode !== shortcode) || !allowedVideoUrl(video.url))
+    throw new ReelSourceError("unavailable");
+  return {
+    url: video.url,
+    metadata: {
+      title:
+        typeof post.caption === "string" && post.caption
+          ? post.caption.slice(0, 500)
+          : "Instagram Reel",
+      creator: typeof owner?.username === "string" ? owner.username.slice(0, 200) : "",
+    },
+  };
 }
 
 export async function resolveReelSource(canonicalUrl: string, shortcode: string) {
   const parsed = canonicalReel(canonicalUrl);
   if (parsed.shortcode !== shortcode) throw new ReelSourceError("unsupported");
   if (!reelProviderConfigured()) throw new ReelSourceError("setup");
-  const endpoint = new URL("https://instagram-looter2.p.rapidapi.com/post");
-  endpoint.searchParams.set("url", parsed.url);
+  const endpoint = new URL("https://" + REEL_HOST + "/api/v1/rapid/igdata/post");
   try {
     const response = await fetch(endpoint, {
+      method: "POST",
+      body: JSON.stringify({ url: parsed.url }),
       headers: {
-        "x-rapidapi-key": process.env.RAPIDAPI_KEY!,
-        "x-rapidapi-host": "instagram-looter2.p.rapidapi.com",
+        "Content-Type": "application/json",
+        "x-rapidapi-key": process.env.RAPIDAPI_KEY!.trim(),
+        "x-rapidapi-host": REEL_HOST,
         Accept: "application/json",
       },
       // Cloudflare Workers supports manual redirects, not redirect: "error".
